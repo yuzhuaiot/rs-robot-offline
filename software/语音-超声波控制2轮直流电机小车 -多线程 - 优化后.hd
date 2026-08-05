@@ -1,0 +1,435 @@
+/**
+ * ============================================================
+ *  若水机器人 · FreeRTOS 
+ *  作者: 刘钰珠
+ *  
+ *    · 去掉中值滤波（单次测距，响应更快）
+ *    · 避障只左转（不随机左右，行为可预期）
+ *    · 非自动驾驶时超声波任务完全挂起
+ * ============================================================
+ */
+
+#include "asr.h"
+extern "C" { void * __dso_handle = 0; }
+#include "setup.h"
+#include "HardwareSerial.h"
+
+//{speak:小蝶-清新女声,vol:8,speed:10,platform:haohaodada,version:V3}
+//{playid:10001,voice:我是若水机器人，请用若水唤醒我}
+//{playid:10002,voice:我休息了，用若水唤醒我}
+
+// ============================================================
+//  引脚定义
+//  引脚编号对应关系：
+//   PC4 20
+//   PA4 4
+//   PA1 1
+//   PA0 0
+// ============================================================
+#define TRIG_PIN      2
+#define ECHO_PIN      3
+#define PIN_MOTOR_A1  20
+#define PIN_MOTOR_A2  4
+#define PIN_MOTOR_B1  1
+#define PIN_MOTOR_B2  0
+#define PIN_LED       13
+
+#define OBSTACLE_DIST_CM          25      // 主避障距离（cm）
+#define OBSTACLE_DIST_DANGEROUS   15      // 二次确认安全距离（cm）
+#define ULTRA_TIMEOUT_US          30000   // 超声波等待超时（us）
+
+// ============================================================
+//  命令枚举
+// ============================================================
+typedef enum {
+    CMD_FORWARD  = 1,
+    CMD_BACKWARD = 2,
+    CMD_LEFT     = 3,
+    CMD_RIGHT    = 4,
+    CMD_STOP     = 5,
+    CMD_AUTO     = 6,
+} RobotCmd_t;
+
+// ============================================================
+//  日志消息结构体
+// ============================================================
+#define LOG_MSG_LEN 64
+typedef struct {
+    uint32_t timestamp_ms;
+    char     msg[LOG_MSG_LEN];
+} LogMsg_t;
+
+// ============================================================
+//  全局句柄
+// ============================================================
+uint32_t snid;
+
+
+
+QueueHandle_t xCmdQueue  = NULL;
+QueueHandle_t xLogQueue  = NULL;
+
+TaskHandle_t  hMotorTask = NULL;
+TaskHandle_t  hUltraTask = NULL;
+TaskHandle_t  hLedTask   = NULL;
+TaskHandle_t  hLogTask   = NULL;
+
+// ============================================================
+//  auto_mode 原子访问
+//
+//  关键规则：auto_mode 只在电机任务（task_motor）内修改。
+//  ASR_CODE 只发命令到队列，不直接碰 auto_mode。。
+// ============================================================
+static bool _auto_mode = false;
+
+static inline bool auto_mode_get() {
+    bool val;
+    portENTER_CRITICAL();
+    val = _auto_mode;
+    portEXIT_CRITICAL();
+    return val;
+}
+
+static inline void auto_mode_set(bool v) {
+    portENTER_CRITICAL();   
+    _auto_mode = v;
+    portEXIT_CRITICAL();
+}
+
+// ============================================================
+//  日志函数（任何任务调用，不直接用 Serial）
+// ============================================================
+static void LOG(const char *msg) {
+    if (xLogQueue == NULL) return;
+    LogMsg_t entry;
+    entry.timestamp_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    uint8_t i = 0;
+    while (i < LOG_MSG_LEN - 1 && msg[i]) { entry.msg[i] = msg[i]; i++; }
+    entry.msg[i] = '\0';
+    xQueueSend(xLogQueue, &entry, 0);
+}
+
+static void LOG_INT(const char *prefix, int32_t val) {
+    if (xLogQueue == NULL) return;
+    LogMsg_t entry;
+    entry.timestamp_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    uint8_t i = 0;
+    while (i < LOG_MSG_LEN - 12 && prefix[i]) { entry.msg[i] = prefix[i]; i++; }
+    if (val < 0) { entry.msg[i++] = '-'; val = -val; }
+    char tmp[12]; uint8_t ti = 0;
+    if (val == 0) { tmp[ti++] = '0'; }
+    while (val > 0) { tmp[ti++] = '0' + (val % 10); val /= 10; }
+    while (ti > 0) { entry.msg[i++] = tmp[--ti]; }
+    entry.msg[i] = '\0';
+    xQueueSend(xLogQueue, &entry, 0);
+}
+
+// ============================================================
+//  底层电机驱动（仅 task_motor 调用）
+// ============================================================
+static void _forward()    { digitalWrite(PIN_MOTOR_A1,1); digitalWrite(PIN_MOTOR_A2,0); digitalWrite(PIN_MOTOR_B1,1); digitalWrite(PIN_MOTOR_B2,0); }
+static void _backward()   { digitalWrite(PIN_MOTOR_A1,0); digitalWrite(PIN_MOTOR_A2,1); digitalWrite(PIN_MOTOR_B1,0); digitalWrite(PIN_MOTOR_B2,1); }
+static void _turn_left()  { digitalWrite(PIN_MOTOR_A1,0); digitalWrite(PIN_MOTOR_A2,1); digitalWrite(PIN_MOTOR_B1,1); digitalWrite(PIN_MOTOR_B2,0); }
+static void _turn_right() { digitalWrite(PIN_MOTOR_A1,1); digitalWrite(PIN_MOTOR_A2,0); digitalWrite(PIN_MOTOR_B1,0); digitalWrite(PIN_MOTOR_B2,1); }
+static void _stop()       { digitalWrite(PIN_MOTOR_A1,0); digitalWrite(PIN_MOTOR_A2,0); digitalWrite(PIN_MOTOR_B1,0); digitalWrite(PIN_MOTOR_B2,0); }
+
+// ============================================================
+//  超声波测距（单次，无滤波，响应更快）
+//  返回 999 视为"远距离无障碍"，而非 0/58=0 触发虚假避障。
+// ============================================================
+static uint32_t yuzhuPulseIn(uint8_t pin, uint8_t level, uint32_t timeout_us)
+{
+    uint32_t start = micros();
+    while (digitalRead(pin) == level) {
+        if (micros() - start > timeout_us) return 0;
+    }
+    while (digitalRead(pin) != level) {
+        if (micros() - start > timeout_us) return 0;
+    }
+    uint32_t pulse_start = micros();
+    while (digitalRead(pin) == level) {
+        if (micros() - pulse_start > timeout_us) return 0;
+    }
+    return micros() - pulse_start;
+}
+
+static uint16_t get_distance()
+{
+    digitalWrite(TRIG_PIN, 0);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, 1);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, 0);
+
+    uint32_t pulse_us = yuzhuPulseIn(ECHO_PIN, 1, ULTRA_TIMEOUT_US);
+
+    // 超时返回 999，不触发虚假避障
+    if (pulse_us == 0) return 999;
+    return (uint16_t)(pulse_us / 58);
+}
+
+// ============================================================
+//  任务①：电机控制
+//
+//  auto_mode 只在这里修改，ASR_CODE 不碰它。
+//  进入/退出自动模式的 vTaskResume/auto_mode_set 都在此处，
+//  时序完全由电机任务单线程控制，无竞争。
+// ============================================================
+void task_motor(void *pvParam)
+{
+    RobotCmd_t cmd;
+    while (1) {
+        if (xQueueReceive(xCmdQueue, &cmd, pdMS_TO_TICKS(500)) == pdTRUE) {
+            LOG_INT("[Motor] cmd=", (int)cmd);
+            switch (cmd) {
+                case CMD_FORWARD:
+                    _forward();
+                    break;
+
+                case CMD_BACKWARD:
+                    _backward();
+                    break;
+
+                case CMD_LEFT:
+                    _turn_left();
+                    vTaskDelay(pdMS_TO_TICKS(120));
+                    _forward();
+                    break;
+
+                case CMD_RIGHT:
+                    auto_mode_set(false);
+                    _turn_right();
+                    vTaskDelay(pdMS_TO_TICKS(120));
+                    _forward();
+                    break;
+
+                case CMD_STOP:
+                    auto_mode_set(false);
+                    _stop();
+                    break;
+
+                case CMD_AUTO:
+                    auto_mode_set(true);
+                    _forward();
+                    LOG("[Motor] Auto ON → resume Ultra");
+                    vTaskResume(hUltraTask);    // 唤醒超声波任务
+                    break;
+
+                default:
+                    auto_mode_set(false);
+                    _stop();
+                    break;
+            }
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+// ============================================================
+//  任务②：超声波避障
+//
+//  非自动驾驶时完全挂起，不触发超声波、不占 CPU。
+//  避障逻辑：只左转（行为可预期，不随机）+ 二次确认。
+//
+//  避障状态机：
+//    CLEAR   → 畅通，前进
+//    BLOCKED → 发现障碍，左转
+//    VERIFY  → > 20 cm 前进，
+// ============================================================
+typedef enum { AVOID_CLEAR, AVOID_BLOCKED, AVOID_VERIFY } AvoidState_t;
+
+void task_ultrasonic(void *pvParam)
+{
+    AvoidState_t state = AVOID_CLEAR;
+
+    while (1) {
+        // 非自动驾驶：自行挂起，等待 vTaskResume 唤醒
+        while (!auto_mode_get()) {
+            state = AVOID_CLEAR;    // 重置状态，下次进入自动模式从头开始
+            LOG("[Ultra] suspend");
+            vTaskSuspend(NULL);     // 挂起，CPU 完全空闲
+            // 唤醒后回到 while 顶部再确认一次 auto_mode
+        }
+
+        // 自动驾驶：测距 + 避障
+        uint16_t dist = get_distance();
+        LOG_INT("[Ultra] dist=", dist);
+
+        switch (state) {
+            case AVOID_CLEAR:
+                if (dist <= OBSTACLE_DIST_DANGEROUS) {
+                    state = AVOID_BLOCKED;
+                    LOG("[DANGEROUS] obstacle! go backward !");
+                    RobotCmd_t turn = CMD_BACKWARD;
+                    xQueueOverwrite(xCmdQueue, &turn);
+                } 
+                
+                if(OBSTACLE_DIST_DANGEROUS < dist && dist <=OBSTACLE_DIST_CM ){
+                    state=AVOID_BLOCKED;
+                    RobotCmd_t left = CMD_LEFT;
+                    xQueueOverwrite(xCmdQueue, &left);
+                }
+                break;
+
+            case AVOID_BLOCKED:
+                // 等电机任务完成左转动作
+                vTaskDelay(pdMS_TO_TICKS(150));
+                state = AVOID_VERIFY;
+                break;
+
+            case AVOID_VERIFY:
+                state = AVOID_CLEAR;
+                if (dist > OBSTACLE_DIST_CM) {
+                    LOG("[Avoid] clear, forward");
+                    RobotCmd_t fwd = CMD_FORWARD;
+                    xQueueOverwrite(xCmdQueue, &fwd);
+                } 
+                break;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(120));
+    }
+    vTaskDelete(NULL);
+}
+
+// ============================================================
+//  任务③：LED 状态指示（自动模式快闪，手动慢闪）
+// ============================================================
+void task_led(void *pvParam)
+{
+    while (1) {
+        uint32_t interval = auto_mode_get() ? 100 : 500;
+        digitalWrite(PIN_LED, 1);
+        vTaskDelay(pdMS_TO_TICKS(interval));
+        digitalWrite(PIN_LED, 0);
+        vTaskDelay(pdMS_TO_TICKS(interval));
+    }
+    vTaskDelete(NULL);
+}
+
+// ============================================================
+//  任务④：日志输出（唯一调用 Serial 的任务）
+// ============================================================
+void task_log(void *pvParam)
+{
+    LogMsg_t entry;
+    while (1) {
+        if (xQueueReceive(xLogQueue, &entry, portMAX_DELAY) == pdTRUE) {
+            Serial.print("[");
+            uint32_t t = entry.timestamp_ms;
+            char ts[10]; uint8_t ti = 0;
+            if (t == 0) { ts[ti++] = '0'; }
+            while (t > 0) { ts[ti++] = '0' + (t % 10); t /= 10; }
+            for (uint8_t pad = ti; pad < 7; pad++) Serial.print(' ');
+            while (ti > 0) Serial.print(ts[--ti]);
+            Serial.print("ms] ");
+            Serial.println(entry.msg);
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+// ============================================================
+//  ASR 语音识别回调（框架调用，不阻塞）
+//
+//  这里只发命令到队列，不碰 auto_mode。
+//  auto_mode 的修改统一交给电机任务处理。
+// ============================================================
+void ASR_CODE()
+{
+    RobotCmd_t cmd;
+    switch (snid) {
+        case 1: cmd = CMD_FORWARD;  break;  // 驾
+        case 2: cmd = CMD_BACKWARD; break;  // 后退
+        case 3: cmd = CMD_LEFT;     break;  // 左转
+        case 4: cmd = CMD_RIGHT;    break;  // 右转
+        case 5: cmd = CMD_STOP;     break;  // 吁
+        case 6: cmd = CMD_AUTO;     break;  // 信马由缰
+        default: return;
+    }
+    xQueueOverwrite(xCmdQueue, &cmd);
+    LOG_INT("[ASR] snid=", (int)snid);
+}
+
+// ============================================================
+//  安全任务创建宏
+// ============================================================
+#define TASK_CREATE_SAFE(fn, name, stack, prio, handle) \
+    do { \
+        if (xTaskCreate(fn, name, stack, NULL, prio, handle) != pdPASS) { \
+            Serial.println("[FATAL] Task " name " failed!"); \
+            _stop(); \
+            while(1) { vTaskDelay(pdMS_TO_TICKS(1000)); } \
+        } \
+    } while(0)
+
+// ============================================================
+//  hardware_init
+// ============================================================
+void hardware_init()
+{
+    vol_set(7);
+
+    xCmdQueue = xQueueCreate(3,  sizeof(RobotCmd_t));
+    xLogQueue = xQueueCreate(16, sizeof(LogMsg_t));
+
+    if (xCmdQueue == NULL || xLogQueue == NULL) {
+        Serial.println("[FATAL] Queue create failed!");
+        _stop();
+        vTaskDelete(NULL);
+        return;
+    }
+
+    TASK_CREATE_SAFE(task_log,        "Log",   256, 1, &hLogTask);
+    TASK_CREATE_SAFE(task_motor,      "Motor", 256, 2, &hMotorTask);
+    TASK_CREATE_SAFE(task_ultrasonic, "Ultra", 256, 2, &hUltraTask);
+    TASK_CREATE_SAFE(task_led,        "LED",   128, 1, &hLedTask);
+
+    vTaskSuspend(hUltraTask);
+
+    LOG("[INIT] Ready.");
+    vTaskDelete(NULL);
+}
+
+// ============================================================
+//  setup（操作系统启动前，只做引脚配置）
+// ============================================================
+void setup()
+{
+    //{ID:0,keyword:"唤醒词",ASR:"若水",ASRTO:"我在"}
+    //{ID:1,keyword:"命令词",ASR:"驾",ASRTO:"若水机器人正在前进，麻烦让一下"}
+    //{ID:2,keyword:"命令词",ASR:"后退",ASRTO:"若水机器人正在后退"}
+    //{ID:3,keyword:"命令词",ASR:"左转",ASRTO:"若水机器人要左转了"}
+    //{ID:4,keyword:"命令词",ASR:"右转",ASRTO:"若水机器人要右转了"}
+    //{ID:5,keyword:"命令词",ASR:"吁",ASRTO:"若水机器人要停止了"}
+    //{ID:6,keyword:"命令词",ASR:"信马由缰",ASRTO:"若水机器人已切换为自动驾驶状态"}
+
+    
+    setPinFun(PIN_MOTOR_A1, SECOND_FUNCTION);  pinMode(PIN_MOTOR_A1, output); 
+    setPinFun(PIN_MOTOR_A2, FIRST_FUNCTION);  pinMode(PIN_MOTOR_A2, output); dpmu_set_adio_reuse(PC4, DIGITAL_MODE);
+    setPinFun(PIN_MOTOR_B1, FIRST_FUNCTION);  pinMode(PIN_MOTOR_B1, output); dpmu_set_adio_reuse(PA0, DIGITAL_MODE); 
+    setPinFun(PIN_MOTOR_B2, FIRST_FUNCTION); pinMode(PIN_MOTOR_B2, output);  dpmu_set_adio_reuse(PA1, DIGITAL_MODE);  
+
+
+    setPinFun(TRIG_PIN, FIRST_FUNCTION); pinMode(TRIG_PIN, output);
+    setPinFun(ECHO_PIN, FIRST_FUNCTION); pinMode(ECHO_PIN, input);
+
+    setPinFun(13, SECOND_FUNCTION);
+    setPinFun(14, SECOND_FUNCTION);
+
+    _stop();
+    digitalWrite(TRIG_PIN, 0);
+    Serial.begin(9600);
+    Serial.println("[SETUP] done.");
+}
+
+
+
+
+
+
+
+
+
+
+/** edittype="asr_procode" */
